@@ -20,7 +20,7 @@
 #include "../includes/cJSON.h"
 #include "../includes/nanomsg/nn.h"
 
-#define SUPERNET_PORT 7774
+#define SUPERNET_PORT 7778
 #define SUPERNET_NETWORKTIMEOUT 10000
 #define SUPERNET_POLLTIMEOUT 1
 #define SUPERNET_APIUSLEEP (SUPERNET_POLLTIMEOUT * 10000)
@@ -83,6 +83,8 @@ struct endpoint calc_epbits(char *transport,uint32_t ipbits,uint16_t port,int32_
 int32_t badass_servers(char servers[][MAX_SERVERNAME],int32_t max,int32_t port);
 int32_t crackfoo_servers(char servers[][MAX_SERVERNAME],int32_t max,int32_t port);
 void SuperNET_init();
+char *SuperNET_JSON(struct supernet_info *myinfo,cJSON *argjson,char *remoteaddr);
+char *SuperNET_rpcparse(struct supernet_info *myinfo,char *retbuf,int32_t bufsize,int32_t *postflagp,char *urlstr,char *remoteaddr);
 
 extern int32_t PULLsock;
 extern struct relay_info RELAYS;
