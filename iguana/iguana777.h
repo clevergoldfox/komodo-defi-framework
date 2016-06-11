@@ -22,6 +22,7 @@ struct exchange_info;
 #include "../crypto777/OS_portable.h"
 #include "../basilisk/basilisk.h"
 #include "../gecko/gecko.h"
+#include "../datachain/datachain.h"
 
 #include "../includes/iguana_defines.h"
 #include "../includes/iguana_types.h"
