@@ -16,23 +16,22 @@ use solana_client::{client_error::{ClientError, ClientErrorKind},
                     rpc_client::RpcClient,
                     rpc_request::TokenAccountsFilter};
 use solana_sdk::hash::Hash;
-use solana_sdk::message::Message;
 use solana_sdk::native_token::{lamports_to_sol, sol_to_lamports};
 use solana_sdk::program_error::ProgramError;
 use solana_sdk::pubkey::ParsePubkeyError;
 use solana_sdk::transaction::Transaction;
 use solana_sdk::{pubkey::Pubkey,
                  signature::{Keypair, Signer}};
-use spl_associated_token_account::{create_associated_token_account, get_associated_token_address};
 use std::{convert::TryFrom,
           fmt::{Debug, Formatter, Result as FmtResult},
           ops::Deref,
-          str::FromStr,
           sync::atomic::AtomicU64,
           sync::Arc};
 
 #[cfg(test)] mod solana_tests;
 mod solana_transaction_transfer;
+
+pub mod spl;
 
 impl From<ClientError> for BalanceError {
     fn from(e: ClientError) -> Self {
@@ -104,7 +103,6 @@ impl From<AccountError> for WithdrawError {
 /// pImpl idiom.
 pub struct SolanaCoinImpl {
     ticker: String,
-    coin_type: SolanaCoinType,
     key_pair: Keypair,
     client: RpcClient,
     decimals: u8,
@@ -162,59 +160,6 @@ async fn check_amount_too_low(coin: &SolanaCoin) -> Result<(BigDecimal, Hash), M
     Ok((sol_required, hash))
 }
 
-async fn withdraw_spl_token_impl(coin: SolanaCoin, req: WithdrawRequest) -> WithdrawResult {
-    let (to_send, my_balance) = check_sufficient_balance(&coin, &req).await?;
-    let (sol_required, hash) = check_amount_too_low(&coin).await?;
-    let system_destination_pubkey = solana_sdk::pubkey::Pubkey::try_from(req.to.as_str())?;
-    let contract_key = coin.get_underlying_contract_pubkey();
-    let auth_key = coin.key_pair.pubkey();
-    let funding_address = coin.get_pubkey()?;
-    let dest_token_address = get_associated_token_address(&system_destination_pubkey, &contract_key);
-    let mut instructions = Vec::with_capacity(1);
-    let account_info = coin.client.get_account(&dest_token_address);
-    if account_info.is_err() {
-        let instruction_creation = create_associated_token_account(&auth_key, &dest_token_address, &contract_key);
-        instructions.push(instruction_creation);
-    }
-    let raw_amount = req.amount.to_f64().unwrap_or_default();
-    let amount = spl_token::ui_amount_to_amount(raw_amount, coin.decimals);
-    let instruction_transfer = spl_token::instruction::transfer(
-        &spl_token::id(),
-        &funding_address,
-        &dest_token_address,
-        &auth_key,
-        &[],
-        amount,
-    )?;
-    instructions.push(instruction_transfer);
-    let msg = Message::new(&instructions, Some(&auth_key));
-    let signers = vec![&coin.key_pair];
-    let tx = Transaction::new(&signers, msg, hash);
-    let serialized_tx = serialize(&tx).map_to_mm(|e| WithdrawError::InternalError(e.to_string()))?;
-    let encoded_tx = hex::encode(&serialized_tx);
-    let received_by_me = if req.to == coin.my_address {
-        to_send.clone()
-    } else {
-        0.into()
-    };
-    Ok(TransactionDetails {
-        tx_hex: encoded_tx.as_bytes().into(),
-        tx_hash: tx.signatures[0].as_ref().into(),
-        from: vec![coin.my_address.clone()],
-        to: vec![req.to],
-        total_amount: to_send.clone(),
-        spent_by_me: to_send.clone(),
-        received_by_me,
-        my_balance_change: &my_balance - &to_send,
-        block_height: 0,
-        timestamp: now_ms() / 1000,
-        fee_details: Some(SolanaFeeDetails { amount: sol_required }.into()),
-        coin: coin.ticker.clone(),
-        internal_id: vec![].into(),
-        kmd_rewards: None,
-    })
-}
-
 async fn withdraw_base_coin_impl(coin: SolanaCoin, req: WithdrawRequest) -> WithdrawResult {
     let (to_send, my_balance) = check_sufficient_balance(&coin, &req).await?;
     let (sol_required, hash) = check_amount_too_low(&coin).await?;
@@ -257,37 +202,11 @@ async fn withdraw_impl(coin: SolanaCoin, req: WithdrawRequest) -> WithdrawResult
             validate_address_result.reason.unwrap_or_else(|| "Unknown".to_string()),
         ));
     }
-    match coin.coin_type {
-        SolanaCoinType::Solana => withdraw_base_coin_impl(coin, req).await,
-        SolanaCoinType::Spl { .. } => withdraw_spl_token_impl(coin, req).await,
-    }
+    withdraw_base_coin_impl(coin, req).await
 }
 
 impl SolanaCoin {
-    fn get_underlying_contract_pubkey(&self) -> Pubkey {
-        let coin = self.clone();
-        match coin.coin_type {
-            SolanaCoinType::Solana => coin.key_pair.pubkey(),
-            SolanaCoinType::Spl { token_addr, .. } => token_addr,
-        }
-    }
-
-    fn get_pubkey(&self) -> Result<Pubkey, MmError<AccountError>> {
-        let coin = self.clone();
-        match coin.coin_type {
-            SolanaCoinType::Solana => Ok(coin.key_pair.pubkey()),
-            SolanaCoinType::Spl { .. } => {
-                let token_accounts = coin.client.get_token_accounts_by_owner(
-                    &coin.key_pair.pubkey(),
-                    TokenAccountsFilter::Mint(coin.get_underlying_contract_pubkey()),
-                )?;
-                if token_accounts.is_empty() {
-                    return MmError::err(AccountError::NotFundedError("account_not_funded".to_string()));
-                }
-                Ok(Pubkey::from_str(token_accounts[0].pubkey.as_str())?)
-            },
-        }
-    }
+    fn get_pubkey(&self) -> Result<Pubkey, MmError<AccountError>> { Ok(self.key_pair.pubkey()) }
 
     fn my_balance_impl(&self, force_base_coin: bool) -> BalanceFut<f64> {
         let coin = self.clone();
@@ -295,44 +214,9 @@ impl SolanaCoin {
             let res = coin.client.get_balance(&coin.key_pair.pubkey())?;
             Ok(solana_sdk::native_token::lamports_to_sol(res))
         };
-        if force_base_coin {
-            let fut = async move { base_coin_balance_functor(coin) };
-            return Box::new(fut.boxed().compat());
-        }
-        let fut = async move {
-            match coin.coin_type {
-                SolanaCoinType::Solana => base_coin_balance_functor(coin),
-                SolanaCoinType::Spl { .. } => {
-                    let token_accounts = coin.client.get_token_accounts_by_owner(
-                        &coin.key_pair.pubkey(),
-                        TokenAccountsFilter::Mint(coin.get_underlying_contract_pubkey()),
-                    )?;
-                    if token_accounts.is_empty() {
-                        return Ok(0.0);
-                    }
-                    let actual_token_pubkey = Pubkey::from_str(token_accounts[0].pubkey.as_str())
-                        .map_err(|e| BalanceError::Internal(format!("{:?}", e)))?;
-                    let amount = coin.client.get_token_account_balance(&actual_token_pubkey)?;
-                    Ok(amount.ui_amount.unwrap_or(0.0))
-                },
-            }
-        };
+        let fut = async move { base_coin_balance_functor(coin) };
         Box::new(fut.boxed().compat())
     }
-}
-
-// TODO: construct the variant later.
-#[allow(dead_code)]
-#[derive(Debug, PartialEq, Eq)]
-enum SolanaCoinType {
-    /// Solana itself or it's forks
-    Solana,
-    /// SPL token with smart contract address
-    /// https://spl.solana.com/
-    Spl {
-        platform: String,
-        token_addr: solana_sdk::pubkey::Pubkey,
-    },
 }
 
 #[mockable]
