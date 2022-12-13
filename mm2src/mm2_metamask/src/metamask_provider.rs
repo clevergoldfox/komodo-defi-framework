@@ -76,7 +76,7 @@ impl<'a> MetamaskSession<'a> {
     }
 
     /// Invokes the `eth_requestAccounts` method.
-    /// https://docs.metamask.io/guide/rpc-api.html#restricted-methods
+    /// https://docs.metamask.io/guide/rpc-api.html#eth-requestaccounts
     pub async fn eth_request_accounts(&mut self) -> MetamaskResult<EthAccount> {
         let accounts: Vec<String> = eth_rpc_await!(self, "eth_requestAccounts")?;
         accounts
